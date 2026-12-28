@@ -17,7 +17,8 @@ import time
 
 import requests
 
-TRADERS = ["4751838302089254401", "5170016259600335617"]      # el número final del link de cada trader
+TRADERS = ["4751838302089254401", "5170016259600335617",
+           "5237550357789132545"]      # el número final del link de cada trader
 CADA = 30                                                     # segundos entre revisiones
 BASE = "https://www.binance.com/bapi/futures/v1/friendly/future/copy-trade/lead-portfolio"
 HEADERS = {"User-Agent": "Mozilla/5.0", "Content-Type": "application/json", "clienttype": "web"}
@@ -142,6 +143,7 @@ def una_vez(nombres):
     """Una sola revisión y termina (para GitHub Actions)."""
     vistas, fallas = cargar(), 0
     primera = not vistas
+    nuevos = [p for p in TRADERS if p not in vistas]
     for pid in TRADERS:
         try:
             revisar(pid, nombres[pid], vistas)
@@ -152,6 +154,11 @@ def una_vez(nombres):
         guardar(vistas)
     if primera and vistas:
         enviar("🔔 Alertas en la nube encendidas.")
+    elif not primera:
+        for pid in nuevos:
+            if pid in vistas:
+                enviar(f"🔔 Ahora también vigilo a {html.escape(nombres[pid])} "
+                       f"({len(vistas[pid])} operaciones de los últimos 7 días ya memorizadas).")
     if fallas == len(TRADERS):
         sys.exit("No pude leer a ningún trader.")
 
