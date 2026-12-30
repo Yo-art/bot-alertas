@@ -13,6 +13,7 @@ Usa TELEGRAM_TOKEN y TELEGRAM_CHAT_ID del .env. No usa claves de Binance.
 Lee la misma consulta pública que usa la página web (no es una API oficial: Binance puede cambiarla).
 """
 import datetime as dt
+import hashlib
 import html
 import json
 import os
@@ -809,6 +810,12 @@ def partir(texto, largo=3900):
 def comandos(vistas, nombres, pedir=None, mandar=None, ahora=None, **lectores):
     """Contesta lo que escribiste desde la última revisión. Solo atiende a tu chat."""
     pedir, mandar, ahora = pedir or telegram_api, mandar or enviar, ahora or time.time()
+    # El contador de mensajes leídos es propio de cada bot: si cambió el token, se empieza de nuevo.
+    huella = hashlib.sha256(os.environ.get("TELEGRAM_TOKEN", "").split(":")[0].encode()).hexdigest()[:10]
+    if vistas.get("_bot") != huella:
+        vistas["_bot"] = huella
+        vistas.pop("_upd", None)
+        vistas.pop("_menu", None)
     if not vistas.get("_menu"):
         menu = [dict(command=c, description=d) for c, d in MENU]
         vistas["_menu"] = bool(pedir("setMyCommands", commands=menu).get("ok"))
@@ -817,12 +824,15 @@ def comandos(vistas, nombres, pedir=None, mandar=None, ahora=None, **lectores):
         if r:
             print(f"No pude leer comandos: {str(r.get('description'))[:150]}")
         return
+    print(f"Comandos: {len(r.get('result', []))} mensajes nuevos")
     for u in r.get("result", []):
         vistas["_upd"] = u["update_id"] + 1
         m = u.get("message") or {}
         texto = m.get("text") or ""
-        if (str(m.get("chat", {}).get("id")) != str(os.environ.get("TELEGRAM_CHAT_ID"))
-                or not texto.startswith("/") or ahora - m.get("date", 0) > 3600):
+        if str(m.get("chat", {}).get("id")) != str(os.environ.get("TELEGRAM_CHAT_ID")):
+            print("Ignoré un mensaje de un chat distinto de TELEGRAM_CHAT_ID")
+            continue
+        if not texto.startswith("/") or ahora - m.get("date", 0) > 3600:
             continue
         try:
             respuesta_texto = responder_comando(texto, vistas, nombres, **lectores)
