@@ -5,9 +5,9 @@ Avisos por Telegram de lo que abren y cierran traders de Copy Trading de Binance
     python bot_alertas.py --probar   # muestra lo último de cada trader y manda un mensaje de prueba
     python bot_alertas.py            # queda vigilando
 
-Manda un solo mensaje por trader con todo lo nuevo (órdenes del mismo par y sentido, sumadas) y, en los
-cierres, dice si la posición quedó cerrada del todo. Además avisa cuando dos o más traders abren la misma
-cripto (mismo sentido u opuesto) y manda un resumen por día.
+Una ficha (un mensaje) por posición: si el trader suma o reduce, se actualiza ese mensaje sin sonar. El cierre
+total llega como respuesta a la ficha, con sonido. Además avisa coincidencias entre traders y manda un resumen
+diario y uno semanal.
 
 Usa TELEGRAM_TOKEN y TELEGRAM_CHAT_ID del .env. No usa claves de Binance.
 Lee la misma consulta pública que usa la página web (no es una API oficial: Binance puede cambiarla).
@@ -61,6 +61,9 @@ ANT SOXX IGV ARTY IBIT CCJ ETN JNJ AMDL NIO XIAOMI HK1888 MEDIATEK FOXCONN ASE D
 USDJPY TSMC JD RBLX FTNT IVV""".split())
 HORA_RESUMEN = 22                                             # hora local del resumen diario
 VENTANA = 24 * 3600 * 1000                                    # una coincidencia cuenta aperturas de las últimas 24 h
+DIA_SEMANAL = 6                                               # 0 = lunes ... 6 = domingo
+MIN_PCT_CAPITAL = 1.0                                         # no avisa posiciones menores a este % del capital del trader
+PUESTOS_CON_DETALLE = 4                                       # del puesto 5 en adelante: solo apertura y cierre total
 CADA = 30                                                     # segundos entre revisiones
 BASE = "https://www.binance.com/bapi/futures/v1/friendly/future/copy-trade/lead-portfolio"
 HEADERS = {"User-Agent": "Mozilla/5.0", "Content-Type": "application/json", "clienttype": "web"}
@@ -113,6 +116,10 @@ def num(x, dec=8):
     return t.translate(str.maketrans(",.", ".,"))
 
 
+def con_signo(x, dec=2):
+    return ("+" if x > 0 else "") + num(x, dec)
+
+
 def datos(o):
     """Sentido (LONG/SHORT) y si la orden abre o cierra."""
     pnl, compra, lado = float(o.get("totalPnl") or 0), o["side"] == "BUY", o.get("positionSide")
@@ -126,39 +133,64 @@ def momento(o):
     return o.get("orderUpdateTime") or o["orderTime"]
 
 
-def agrupar(nuevas):
-    """Suma las órdenes nuevas del mismo par, sentido y tipo (apertura o cierre)."""
-    grupos = {}
-    for o, cantidad in nuevas:                             # cantidad = lo que todavía no se avisó
-        lado, cierre = datos(o)
-        g = grupos.setdefault((o["symbol"], lado, cierre), dict(
-            symbol=o["symbol"], lado=lado, cierre=cierre, qty=0.0, valor=0.0, pnl=0.0, n=0, t=0, desde=momento(o),
-            moneda=o.get("baseAsset") or re.sub(r"(USDT|USDC|USD1)$", "", o["symbol"]),
-            cotiza=o.get("quoteAsset") or "USDT", claves=[]))
-        parte = cantidad / float(o["executedQty"])
-        g["qty"] += cantidad
-        g["valor"] += cantidad * float(o["avgPrice"])
-        g["pnl"] += float(o.get("totalPnl") or 0) * parte
-        g["n"] += 1
-        g["t"] = max(g["t"], momento(o))
-        g["desde"] = min(g["desde"], momento(o))
-    return sorted(grupos.values(), key=lambda g: g["desde"])
+def hora(ms):
+    return dt.datetime.fromtimestamp(ms / 1000).strftime("%d-%m %H:%M")
 
+
+def duracion(ms):
+    m = max(0, int(ms / 60000))
+    if m < 60:
+        return f"{m} min"
+    if m < 48 * 60:
+        return f"{m // 60} h {m % 60} min"
+    return f"{m // 1440} días"
+
+
+def puesto(pid):
+    return FICHAS.get(pid, ("", 99, ""))[1]
+
+
+def apodo(pid, nombres):
+    alias, p, _ = FICHAS.get(pid, ("", None, ""))
+    return f"{alias} (#{p})" if p else html.escape(nombres.get(pid, pid))
+
+
+# ------------------------------------------------------------------ consultas a Binance
 
 def posiciones(pid, pagina):
     cuerpo = dict(portfolioId=pid, pageNumber=pagina, pageSize=50, sort="OPENING")
     return respuesta(requests.post(f"{BASE}/position-history", json=cuerpo, headers=HEADERS, timeout=20)).get("list") or []
 
 
-def buscar_posicion(pid, g, leer=posiciones):
+def capital(pid):
+    """Capital propio del trader (para saber cuánto pesa cada posición). None si no se puede leer."""
+    try:
+        d = respuesta(requests.get(f"{BASE}/detail", params={"portfolioId": pid}, headers=HEADERS, timeout=20))
+        return float(d.get("marginBalance") or 0) or None
+    except Exception:
+        return None
+
+
+def rendimiento(pid, nombre_trader, plazo):
+    try:
+        cuerpo = dict(pageNumber=1, pageSize=20, timeRange=plazo, dataType="AUM", favoriteOnly=False, hideFull=False,
+                      nickname=nombre_trader, order="DESC", userAsset=0, portfolioType="ALL")
+        url = BASE.replace("lead-portfolio", "home-page/query-list")
+        lista = respuesta(requests.post(url, json=cuerpo, headers=HEADERS, timeout=20)).get("list") or []
+        return next(float(x["roi"]) for x in lista if x.get("leadPortfolioId") == pid)
+    except Exception:
+        return None
+
+
+def buscar_posicion(pid, symbol, lado, t, leer=posiciones):
     """La posición del historial a la que pertenece un cierre, o None si no se puede saber."""
     try:
         for pagina in (1, 2, 3):
             lista = leer(pid, pagina)
             for p in lista:
-                if (p.get("symbol") == g["symbol"] and str(p.get("side", "")).upper() == g["lado"]
-                        and p.get("opened", 0) <= g["t"] + 10_000
-                        and (p.get("closed") is None or p["closed"] >= g["t"] - 10_000)):
+                if (p.get("symbol") == symbol and str(p.get("side", "")).upper() == lado
+                        and p.get("opened", 0) <= t + 10_000
+                        and (p.get("closed") is None or p["closed"] >= t - 10_000)):
                     return p
             if len(lista) < 50:
                 break
@@ -167,181 +199,415 @@ def buscar_posicion(pid, g, leer=posiciones):
     return None
 
 
-def bloque(g, pos=None, ahora=None):
-    precio = g["valor"] / g["qty"]
-    hora = dt.datetime.fromtimestamp(g["t"] / 1000).strftime("%d-%m %H:%M")
-    hace = max(0, int(((ahora or time.time()) - g["t"] / 1000) / 60))
-    es_accion = g["moneda"] in NO_CRIPTO
-    lineas = ["✅ <b>CIERRE</b>" if g["cierre"] else ("🟢 <b>APERTURA</b>" if g["lado"] == "LONG" else "🔴 <b>APERTURA</b>"),
-              f"Movimiento: <b>{g['lado']}</b>",
-              f"{'Activo' if es_accion else 'Cripto'}: <b>{html.escape(g['moneda'])}</b>"
-              + (" ⚠️ no es cripto" if es_accion else ""),
-              f"Precio: {num(precio)} {g['cotiza']}",
-              f"Cantidad: {num(g['qty'])} {html.escape(g['moneda'])}",
-              f"Valor: {num(g['valor'], 2)} {g['cotiza']}"]
-    if g["cierre"]:
-        signo = "+" if g["pnl"] > 0 else ""
-        lineas.append(f"PnL: <b>{signo}{num(g['pnl'], 2)} {g['cotiza']}</b> {'📈' if g['pnl'] > 0 else '📉'}")
-        if pos and pos.get("avgCost"):
-            lineas.append(f"Entrada promedio: {num(float(pos['avgCost']))} · x{pos.get('leverage', '?')}")
-        estado = (pos or {}).get("status")
-        if estado == "All Closed":
-            lineas.append("🔒 <b>CERRÓ TODA la posición</b>")
-        elif estado == "Partially Closed":
-            lineas.append("⏳ <b>Cierre parcial</b>: la posición sigue abierta")
+# ------------------------------------------------------------------ Telegram
+
+def telegram(metodo, **datos_envio):
+    try:
+        r = requests.post(f"https://api.telegram.org/bot{os.environ['TELEGRAM_TOKEN']}/{metodo}", timeout=20,
+                          json=dict(chat_id=os.environ["TELEGRAM_CHAT_ID"], parse_mode="HTML",
+                                    disable_web_page_preview=True, **datos_envio))
+        return r.json()
+    except Exception as e:                                 # no se imprime el error: trae el token en el link
+        print(f"Telegram no respondió ({type(e).__name__})")
+        return {}
+
+
+def enviar(texto, silencio=False, responder=None):
+    """Devuelve el número del mensaje enviado, o None si no salió."""
+    extra = dict(disable_notification=silencio)
+    if responder:
+        extra.update(reply_to_message_id=responder, allow_sending_without_reply=True)
+    r = telegram("sendMessage", text=texto, **extra)
+    return r["result"]["message_id"] if r.get("ok") else None
+
+
+def editar(mensaje_id, texto):
+    """True: actualizado. False: ese mensaje ya no se puede editar. None: falló la conexión (reintentar)."""
+    r = telegram("editMessageText", message_id=mensaje_id, text=texto)
+    if r.get("ok") or "not modified" in str(r.get("description", "")):
+        return True
+    return False if r.get("error_code") == 400 else None
+
+
+# ------------------------------------------------------------------ fichas de posición
+
+def nueva_ficha(o, lado):
+    return dict(symbol=o["symbol"], lado=lado,
+                moneda=o.get("baseAsset") or re.sub(r"(USDT|USDC|USD1)$", "", o["symbol"]),
+                cotiza=o.get("quoteAsset") or "USDT", q_ab=0.0, v_ab=0.0, q_ce=0.0, v_ce=0.0, pnl=0.0,
+                sumas=0, reducciones=0, abrio=momento(o), ultima=momento(o), entrada=None, previa=False,
+                msg=None, cap=None, duda=0)
+
+
+def aplicar(f, o, cantidad, contar=True):
+    """Suma a la ficha la parte todavía no contada de una orden."""
+    precio, (_, cierre) = float(o["avgPrice"]), datos(o)
+    if cierre:
+        f["q_ce"] += cantidad
+        f["v_ce"] += cantidad * precio
+        f["pnl"] += float(o.get("totalPnl") or 0) * cantidad / float(o["executedQty"])
+        f["reducciones"] += contar
+    else:
+        if contar and (f["q_ab"] > 0 or f["previa"]):
+            f["sumas"] += 1
+        f["q_ab"] += cantidad
+        f["v_ab"] += cantidad * precio
+    f["ultima"] = max(f["ultima"], momento(o))
+
+
+def anteriores(lista, symbol, lado, desde):
+    """Si por las órdenes de los últimos 7 días la posición ya venía abierta, la reconstruye."""
+    f = None
+    for o in sorted(lista, key=momento):
+        l, cierre = datos(o)
+        if o["symbol"] != symbol or l != lado or momento(o) >= desde or float(o["executedQty"]) <= 0:
+            continue
+        if f is None:
+            if cierre:
+                continue
+            f = nueva_ficha(o, lado)
+        aplicar(f, o, float(o["executedQty"]), contar=False)
+        if f["q_ce"] >= f["q_ab"] * 0.999:
+            f = None
+    if f:
+        f["previa"], f["pnl"], f["reducciones"] = True, 0.0, 0
+    return f
+
+
+def entrada(f):
+    return f["entrada"] or (f["v_ab"] / f["q_ab"] if f["q_ab"] else None)
+
+
+def abierta(f):
+    return max(0.0, f["q_ab"] - f["q_ce"])
+
+
+def valor(f):
+    return abierta(f) * (entrada(f) or 0)
+
+
+def titulo(f, pid):
+    alias, p, _ = FICHAS.get(pid, ("", None, ""))
+    medalla = {1: "🥇", 2: "🥈", 3: "🥉"}.get(p, f"#{p}" if p else "")
+    accion = " ⚠️ no es cripto" if f["moneda"] in NO_CRIPTO else ""
+    return f"<b>{f['lado']} {html.escape(f['moneda'])}</b>{accion} · {alias} {medalla}".rstrip()
+
+
+def texto_ficha(f, pid, nombre_trader, cerrada=False):
+    icono = "⚫ CERRADA ·" if cerrada else ("🟢" if f["lado"] == "LONG" else "🔴")
+    lineas = [f"{icono} {titulo(f, pid)}",
+              f"<code>{html.escape(nombre_trader)}</code> · {FICHAS.get(pid, ('', 0, ''))[2]}"]
+    if f["previa"]:
+        lineas.append("<i>Ya estaba abierta antes de este aviso</i>")
+    if entrada(f):
+        lineas.append(f"Entrada prom.: {num(entrada(f))} {f['cotiza']}")
+    if not cerrada:
+        if abierta(f) > 0:
+            peso = f" ({num(100 * valor(f) / f['cap'], 1)}% de su capital)" if f["cap"] else ""
+            lineas.append(f"Tamaño: {num(valor(f), 2)} {f['cotiza']} · {num(abierta(f))} {html.escape(f['moneda'])}{peso}")
         else:
-            lineas.append("❔ No pude confirmar si cerró toda la posición")
-    ordenes = f" · {g['n']} órdenes sumadas" if g["n"] > 1 else ""
-    lineas.append(f"🕒 {hora} (hace {hace} min){ordenes}")
+            lineas.append("Tamaño: sin dato")
+    cambios = []
+    if f["sumas"]:
+        cambios.append(f"Sumó {f['sumas']} {'vez' if f['sumas'] == 1 else 'veces'}")
+    if f["reducciones"] and not cerrada:
+        cambios.append(f"Redujo {f['reducciones']} {'vez' if f['reducciones'] == 1 else 'veces'} "
+                       f"(PnL {con_signo(f['pnl'])})")
+    if cambios:
+        lineas.append(" · ".join(cambios))
+    if f["duda"] and not cerrada:
+        lineas.append("❔ Todavía no pude confirmar si cerró todo")
+    cuando = f"abrió {hora(f['abrio'])}" if not f["previa"] else "abierta de antes"
+    lineas.append(f"🕒 {cuando} · último movimiento {hora(f['ultima'])}")
+    lineas.append(f'<a href="https://www.binance.com/es-AR/copy-trading/lead-details/{pid}">Ver perfil</a>')
     return "\n".join(lineas)
 
 
-def cabecera(pid, nombre_trader):
-    alias, puesto, palabra = FICHAS.get(pid, ("", None, ""))
-    if puesto is None:
-        return f"👤 <b>{html.escape(nombre_trader)}</b>"
-    medalla = {1: "🥇", 2: "🥈", 3: "🥉"}.get(puesto, "🏅")
-    return (f"👤 <b>{alias}</b> ({html.escape(nombre_trader)})\n"
-            f"{medalla} Puesto {puesto} de {len(FICHAS)} · {palabra}")
+def resultado(f, pos):
+    """Números del cierre total; usa los de la posición completa que publica Binance."""
+    pos = pos or {}
+    entra = float(pos.get("avgCost") or 0) or entrada(f)
+    sale = float(pos.get("avgClosePrice") or 0) or (f["v_ce"] / f["q_ce"] if f["q_ce"] else None)
+    pnl = float(pos["closingPnl"]) if pos.get("closingPnl") is not None else f["pnl"]
+    movimiento = None
+    if entra and sale:
+        movimiento = (sale / entra - 1) * 100 * (1 if f["lado"] == "LONG" else -1)
+    return entra, sale, pnl, movimiento
 
 
-def armar(pid, nombre_trader, grupos, leer_pos=posiciones):
-    """Devuelve [(texto, grupos incluidos)], partido si pasa el largo máximo de Telegram."""
-    enlace = f'<a href="https://www.binance.com/es-AR/copy-trading/lead-details/{pid}">Ver perfil</a>'
-    tope = cabecera(pid, nombre_trader)
-    partes, texto, dentro = [], tope, []
-    for g in grupos:
-        pos = buscar_posicion(pid, g, leer_pos) if g["cierre"] else None
-        g["estado"] = (pos or {}).get("status")
-        b = bloque(g, pos)
-        if dentro and len(texto) + len(b) > 3600:
-            partes.append((texto + "\n\n" + enlace, dentro))
-            texto, dentro = tope, []
-        texto += "\n\n" + b
-        dentro.append(g)
-    if dentro:
-        partes.append((texto + "\n\n" + enlace, dentro))
-    return partes
+def texto_cierre(f, pid, pos):
+    entra, sale, pnl, movimiento = resultado(f, pos)
+    lineas = [f"{'✅' if pnl > 0 else '❌'} CERRÓ {titulo(f, pid)}",
+              f"PnL: <b>{con_signo(pnl)} {f['cotiza']}</b>"]
+    if movimiento is not None:
+        lineas.append(f"Precio: {con_signo(movimiento)}% ({num(entra)} → {num(sale)})")
+    if pos.get("roi") is not None:
+        lineas.append(f"Sobre el margen: {con_signo(float(pos['roi']) * 100, 1)}% (x{pos.get('leverage', '?')})")
+    if pos.get("opened") and pos.get("closed"):
+        lineas.append(f"Duró {duracion(pos['closed'] - pos['opened'])}")
+    lineas.append(f"🕒 {hora(f['ultima'])}")
+    return "\n".join(lineas)
 
 
-def enviar(texto):
-    try:
-        r = requests.post(f"https://api.telegram.org/bot{os.environ['TELEGRAM_TOKEN']}/sendMessage", timeout=20,
-                          json=dict(chat_id=os.environ["TELEGRAM_CHAT_ID"], text=texto, parse_mode="HTML",
-                                    disable_web_page_preview=True))
-        return bool(r.json().get("ok"))
-    except Exception as e:                                 # no se imprime el error: trae el token en el link
-        print(f"Telegram no respondió ({type(e).__name__})")
-        return False
+# ------------------------------------------------------------------ registro
+
+def anotar(vistas, pid, **cambios):
+    for periodo in ("_dia", "_sem"):
+        d = vistas.setdefault(periodo, {}).setdefault(pid, dict(nuevas=0, cerradas=0, gan=0, per=0, pnl=0.0))
+        for k, v in cambios.items():
+            d[k] = d.get(k, 0) + v
 
 
-def revisar(pid, trader, vistas, leer=operaciones, mandar=enviar, leer_pos=posiciones):
+def marcar_abierta(vistas, pid, f, abre):
+    if f["moneda"] in NO_CRIPTO:
+        return
+    moneda = vistas.setdefault("_abiertas", {}).setdefault(f["moneda"], {})
+    if abre:
+        moneda[f"{pid}|{f['lado']}"] = f["ultima"]
+    else:
+        moneda.pop(f"{pid}|{f['lado']}", None)
+
+
+class Trader:
+    """Lo necesario para procesar un trader en una vuelta."""
+
+    def __init__(self, pid, nombre_trader, vistas, mandar, cambiar, leer_pos, leer_cap):
+        self.pid, self.nombre, self.vistas = pid, nombre_trader, vistas
+        self.mandar, self.cambiar, self.leer_pos, self.leer_cap = mandar, cambiar, leer_pos, leer_cap
+        self.fichas = vistas.setdefault("_pos", {})
+
+    def publicar(self, f, silencio):
+        """Crea la ficha o actualiza la que ya está. True si quedó al día en Telegram."""
+        texto = texto_ficha(f, self.pid, self.nombre)
+        if f["msg"]:
+            ok = self.cambiar(f["msg"], texto)
+            if ok is None:
+                return False
+            if ok:
+                return True
+        f["msg"] = self.mandar(texto, silencio=silencio)
+        return f["msg"] is not None
+
+    def cerrar(self, f, pos):
+        chica = not f["msg"] and f["cap"] and f["q_ab"] * (entrada(f) or 0) < MIN_PCT_CAPITAL / 100 * f["cap"]
+        if not chica:                                      # lo que nunca llegó al mínimo no se avisa
+            if not f["msg"]:
+                f["msg"] = self.mandar(texto_ficha(f, self.pid, self.nombre), silencio=True)
+                if not f["msg"]:
+                    return False
+            if not self.mandar(texto_cierre(f, self.pid, pos), responder=f["msg"]):
+                return False
+            self.cambiar(f["msg"], texto_ficha(f, self.pid, self.nombre, cerrada=True))
+        pnl = resultado(f, pos)[2]
+        anotar(self.vistas, self.pid, cerradas=1, gan=int(pnl > 0), per=int(pnl <= 0), pnl=pnl)
+        marcar_abierta(self.vistas, self.pid, f, False)
+        return True
+
+    def procesar(self, clave_pos, ordenes, historial):
+        """Órdenes nuevas de una misma posición. True si ya se pueden dar por avisadas."""
+        symbol, lado = ordenes[0][0]["symbol"], datos(ordenes[0][0])[0]
+        cierres = [momento(o) for o, _ in ordenes if datos(o)[1]]
+        pos = buscar_posicion(self.pid, symbol, lado, max(cierres), self.leer_pos) if cierres else None
+        total = bool(pos) and pos.get("status") == "All Closed"
+        despues = []
+        if total and pos.get("closed"):
+            despues = [(o, q) for o, q in ordenes if momento(o) > pos["closed"] + 10_000]
+            ordenes = [(o, q) for o, q in ordenes if momento(o) <= pos["closed"] + 10_000]
+
+        f = dict(self.fichas[clave_pos]) if clave_pos in self.fichas else None
+        if f is None:
+            desde = min(momento(o) for o, _ in ordenes)
+            f = anteriores(historial, symbol, lado, desde) or nueva_ficha(ordenes[0][0], lado)
+            if pos and pos.get("opened", desde) < desde - 60_000:
+                f["previa"] = True
+        sin_avisar = not f["msg"]
+        for o, q in ordenes:
+            aplicar(f, o, q)
+        if pos and pos.get("avgCost"):
+            f["entrada"] = float(pos["avgCost"])
+        f["cap"] = f["cap"] or self.leer_cap(self.pid)
+
+        if total:
+            if not self.cerrar(f, pos):
+                return False
+            self.fichas.pop(clave_pos, None)
+            if despues:                                    # volvió a abrir después de cerrar
+                self.procesar(clave_pos, despues, [])
+            return True
+
+        f["duda"] = 1 if cierres and not pos else 0
+        abre = any(not datos(o)[1] for o, _ in ordenes)
+        chica = sin_avisar and f["cap"] and not f["previa"] and valor(f) < MIN_PCT_CAPITAL / 100 * f["cap"]
+        completo = puesto(self.pid) <= PUESTOS_CON_DETALLE
+        if not chica and (sin_avisar or completo):
+            if not self.publicar(f, silencio=f["previa"] or not abre):
+                return False
+            if sin_avisar and not f["previa"]:
+                anotar(self.vistas, self.pid, nuevas=1)
+        if abre and not chica:
+            marcar_abierta(self.vistas, self.pid, f, True)
+        self.fichas[clave_pos] = f
+        return True
+
+    def revisar_dudas(self):
+        """Cierres que Binance todavía no confirmaba: se vuelve a mirar durante unas vueltas."""
+        for clave_pos, f in list(self.fichas.items()):
+            if not clave_pos.startswith(self.pid + "|") or not 0 < f["duda"] <= 6:
+                continue
+            pos = buscar_posicion(self.pid, f["symbol"], f["lado"], f["ultima"], self.leer_pos)
+            if pos and pos.get("status") == "All Closed":
+                if self.cerrar(f, pos):
+                    self.fichas.pop(clave_pos)
+            elif pos:
+                f["duda"] = 0
+                if f["msg"]:
+                    self.cambiar(f["msg"], texto_ficha(f, self.pid, self.nombre))
+            else:
+                f["duda"] += 1
+
+
+def revisar(pid, trader, vistas, leer=operaciones, mandar=enviar, cambiar=editar, leer_pos=posiciones,
+            leer_cap=capital):
     """Avisa lo nuevo. En la primera lectura de un trader solo memoriza, para no mandar todo lo viejo."""
     lista = leer(pid)
     if pid not in vistas:
         vistas[pid] = {clave(pid, o): float(o["executedQty"]) for o in lista}
         print(f"{trader}: listo, {len(lista)} operaciones anteriores memorizadas")
         return
-    nuevas, marcas = [], {}
-    for o in lista:
+    t = Trader(pid, trader, vistas, mandar, cambiar, leer_pos, leer_cap)
+    t.revisar_dudas()
+    grupos, marcas = {}, {}
+    for o in sorted(lista, key=momento):
         k, qty = clave(pid, o), float(o["executedQty"])
         antes = vistas[pid].get(k, 0)
         if qty <= antes:
             continue
-        nuevas.append((o, qty - antes))
-        lado, cierre = datos(o)
-        marcas.setdefault((o["symbol"], lado, cierre), {})[k] = qty
-    if not nuevas:
-        return
-    for texto, grupos in armar(pid, trader, agrupar(nuevas), leer_pos):
-        if not mandar(texto):                              # si no sale, se reintenta en la próxima vuelta
-            break
-        for g in grupos:
-            vistas[pid].update(marcas[(g["symbol"], g["lado"], g["cierre"])])
-            registrar(vistas, pid, g)
-        print(f"Aviso enviado: {trader} ({len(grupos)} movimientos)")
-        time.sleep(1)
+        clave_pos = f"{pid}|{o['symbol']}|{datos(o)[0]}"
+        grupos.setdefault(clave_pos, []).append((o, qty - antes))
+        marcas.setdefault(clave_pos, {})[k] = qty
+    for clave_pos, ordenes in grupos.items():
+        if t.procesar(clave_pos, ordenes, lista):          # si no sale, se reintenta en la próxima vuelta
+            vistas[pid].update(marcas[clave_pos])
+            print(f"Procesado: {trader} {clave_pos.split('|', 1)[1]} ({len(ordenes)} órdenes)")
+            time.sleep(1)
 
 
-def registrar(vistas, pid, g):
-    """Anota lo avisado, para el resumen del día y para detectar coincidencias."""
-    d = vistas.setdefault("_dia", {}).setdefault(pid, dict(ap=0, ci=0, pnl=0.0, monedas=[]))
-    d["ci" if g["cierre"] else "ap"] += g["n"]
-    if g["cierre"]:
-        d["pnl"] += g["pnl"]
-    if g["moneda"] not in d["monedas"]:
-        d["monedas"].append(g["moneda"])
-    if g["moneda"] in NO_CRIPTO:
-        return
-    moneda = vistas.setdefault("_abiertas", {}).setdefault(g["moneda"], {})
-    quien = f"{pid}|{g['lado']}"
-    if not g["cierre"]:
-        moneda[quien] = g["t"]
-    elif g.get("estado") == "All Closed":
-        moneda.pop(quien, None)
+# ------------------------------------------------------------------ coincidencias y resúmenes
+
+def sigue_abierta(pid, moneda, lado, t, cache, leer=posiciones):
+    """'abierta', 'parcial' (cerró una parte), 'cerrada', o None si ahora no se puede comprobar."""
+    try:
+        if pid not in cache:
+            lista = []
+            for pagina in (1, 2, 3):
+                tramo = leer(pid, pagina)
+                lista += tramo
+                if len(tramo) < 50:
+                    break
+            cache[pid] = lista
+    except Exception as e:
+        print(f"No pude comprobar si sigue abierta ({type(e).__name__})")
+        return None
+    simbolos = {moneda + c for c in ("USDT", "USDC", "USD1")}
+    propias = [p for p in cache[pid] if p.get("symbol") in simbolos and str(p.get("side", "")).upper() == lado]
+    if any(p.get("status") == "All Closed" and (p.get("closed") or 0) >= t - 10_000 for p in propias):
+        return "cerrada"
+    return "parcial" if any(p.get("status") == "Partially Closed" for p in propias) else "abierta"
 
 
-def apodo(pid, nombres):
-    alias, puesto, _ = FICHAS.get(pid, ("", None, ""))
-    return f"{alias} (#{puesto})" if puesto else html.escape(nombres.get(pid, pid))
-
-
-def coincidencias(vistas, nombres, mandar, ahora):
+def coincidencias(vistas, nombres, mandar, ahora, leer_pos=posiciones):
     abiertas, avisadas = vistas.get("_abiertas", {}), vistas.setdefault("_coinc", {})
+    cache = {}
     for moneda in list(abiertas):
         quienes = {k: t for k, t in abiertas[moneda].items() if ahora - t <= VENTANA}
         abiertas[moneda] = quienes
         ya = [k for k in avisadas.get(moneda, []) if k in quienes]
         avisadas[moneda] = ya
-        traders = {k.split("|")[0] for k in quienes}
-        if len(traders) < 2 or not set(quienes) - set(ya):
+        if len({k.split("|")[0] for k in quienes}) < 2 or not set(quienes) - set(ya):
             continue
-        lineas = [f"⚡ <b>COINCIDENCIA en {html.escape(moneda)}</b>"]
+        estados = {k: sigue_abierta(k.split("|")[0], moneda, k.split("|")[1], t, cache, leer_pos)
+                   for k, t in quienes.items()}
+        for k, estado in estados.items():
+            if estado == "cerrada":
+                del quienes[k]                             # es el mismo diccionario guardado: queda borrada
+        avisadas[moneda] = ya = [k for k in ya if k in quienes]
+        confirmadas = {k: t for k, t in quienes.items() if estados[k]}
+        if len({k.split("|")[0] for k in confirmadas}) < 2 or not set(confirmadas) - set(ya):
+            continue
+        quienes = confirmadas
         lados = {k.split("|")[1] for k in quienes}
-        lineas.append("Sentidos OPUESTOS ⚔️" if len(lados) > 1 else f"Todos en el mismo sentido: <b>{next(iter(lados))}</b>")
+        lineas = [f"⚡ <b>COINCIDENCIA en {html.escape(moneda)}</b>",
+                  "Sentidos OPUESTOS ⚔️" if len(lados) > 1 else f"Todos en el mismo sentido: <b>{next(iter(lados))}</b>"]
         for lado, icono in (("LONG", "🟢"), ("SHORT", "🔴")):
-            gente = sorted((k for k in quienes if k.endswith("|" + lado)),
-                           key=lambda k: FICHAS.get(k.split("|")[0], ("", 99, ""))[1])
-            for k in gente:
+            for k in sorted((k for k in quienes if k.endswith("|" + lado)), key=lambda k: puesto(k.split("|")[0])):
                 horas = (ahora - quienes[k]) / 3_600_000
                 cuando = "hace menos de 1 h" if horas < 1 else f"hace {int(horas)} h"
-                lineas.append(f"{icono} {lado}: {apodo(k.split('|')[0], nombres)} · abrió {cuando}")
+                parte = " · ya cerró una parte" if estados[k] == "parcial" else ""
+                lineas.append(f"{icono} {lado}: {apodo(k.split('|')[0], nombres)} · {cuando}{parte}")
         if mandar("\n".join(lineas)):
             avisadas[moneda] = list(quienes)
 
 
-def resumen(vistas, nombres, mandar, ahora):
+def resumen(vistas, nombres, mandar, ahora, leer_pos=posiciones):
     """Una vez por día, en la primera revisión desde HORA_RESUMEN."""
     fecha = dt.datetime.fromtimestamp(ahora / 1000)
     hoy = fecha.strftime("%Y-%m-%d")
     if fecha.hour < HORA_RESUMEN or vistas.get("_resumen") == hoy:
         return
-    dia, lineas, quietos = vistas.get("_dia", {}), [f"📊 <b>RESUMEN DEL DÍA {fecha:%d-%m}</b>"], []
-    for pid in sorted(TRADERS, key=lambda p: FICHAS.get(p, ("", 99, ""))[1]):
+    dia, fichas = vistas.get("_dia", {}), vistas.get("_pos", {})
+    lineas, quietos, cache = [f"📊 <b>RESUMEN DEL DÍA {fecha:%d-%m}</b>"], [], {}
+    for pid in sorted(TRADERS, key=puesto):
         d = dia.get(pid)
-        if not d:
+        abiertas = [f for k, f in fichas.items() if k.startswith(pid + "|") and f["msg"]
+                    and sigue_abierta(pid, f["moneda"], f["lado"], f["ultima"], cache, leer_pos) != "cerrada"]
+        if not d and not abiertas:
             quietos.append(apodo(pid, nombres))
             continue
-        texto = f"\n<b>{apodo(pid, nombres)}</b>\nÓrdenes: {d['ap']} de apertura, {d['ci']} de cierre"
-        if d["ci"]:
-            signo = "+" if d["pnl"] > 0 else ""
-            texto += f"\nPnL realizado: <b>{signo}{num(d['pnl'], 2)} USDT</b> {'📈' if d['pnl'] > 0 else '📉'}"
-        texto += "\nOperó: " + html.escape(", ".join(d["monedas"][:6])) + ("…" if len(d["monedas"]) > 6 else "")
+        texto = f"\n<b>{apodo(pid, nombres)}</b>"
+        if d:
+            texto += f"\nNuevas: {d.get('nuevas', 0)} · Cerradas: {d.get('cerradas', 0)}"
+            if d.get("cerradas"):
+                texto += (f" ({d.get('gan', 0)} ✅ {d.get('per', 0)} ❌)"
+                          f"\nPnL de lo cerrado: <b>{con_signo(d.get('pnl', 0))} USDT</b>")
+        if abiertas:
+            nombres_ab = ", ".join(f"{f['lado']} {f['moneda']}" for f in abiertas[:6])
+            texto += f"\nAbiertas ({len(abiertas)}): {html.escape(nombres_ab)}" + ("…" if len(abiertas) > 6 else "")
         lineas.append(texto)
     if quietos:
         lineas.append("\nSin movimientos: " + ", ".join(quietos))
-    lineas.append("\n<i>El PnL es de la cuenta de cada trader, no una ganancia tuya.</i>")
+    lineas.append("\n<i>El PnL es de cada trader, no tuyo. Las abiertas son las que vio el bot.</i>")
     if mandar("\n".join(lineas)):
         vistas["_resumen"], vistas["_dia"] = hoy, {}
 
 
+def semanal(vistas, nombres, mandar, ahora, leer_roi=rendimiento):
+    """El día DIA_SEMANAL, desde HORA_RESUMEN: compara a los traders para decidir a quién sacar."""
+    fecha = dt.datetime.fromtimestamp(ahora / 1000)
+    hoy = fecha.strftime("%Y-%m-%d")
+    if fecha.weekday() != DIA_SEMANAL or fecha.hour < HORA_RESUMEN or vistas.get("_semanal") == hoy:
+        return
+    sem = vistas.get("_sem", {})
+    filas = [(pid, sem.get(pid, {}), leer_roi(pid, nombres.get(pid, pid), "7D"),
+              leer_roi(pid, nombres.get(pid, pid), "30D")) for pid in TRADERS]
+    filas.sort(key=lambda x: (x[2] is None, -(x[2] or 0)))
+    pct = lambda v: "sin dato" if v is None else con_signo(v, 1) + "%"
+    lineas = [f"🗓 <b>RESUMEN SEMANAL al {fecha:%d-%m}</b>", "Ordenados por ROI de 7 días"]
+    for i, (pid, d, r7, r30) in enumerate(filas, 1):
+        lineas.append(f"\n{i}. <b>{apodo(pid, nombres)}</b>\nROI 7d: {pct(r7)} · 30d: {pct(r30)}\n"
+                      f"Cerradas: {d.get('cerradas', 0)} ({d.get('gan', 0)} ✅ {d.get('per', 0)} ❌) · "
+                      f"PnL {con_signo(d.get('pnl', 0))} USDT")
+    lineas.append("\n<i>El ROI lo publica Binance; las cerradas son las que vio el bot.</i>")
+    if mandar("\n".join(lineas)):
+        vistas["_semanal"], vistas["_sem"] = hoy, {}
+
+
 def extras(vistas, nombres, mandar=None, ahora=None):
     mandar, ahora = mandar or enviar, ahora or int(time.time() * 1000)
-    try:
-        coincidencias(vistas, nombres, mandar, ahora)
-        resumen(vistas, nombres, mandar, ahora)
-    except Exception as e:                                 # un error acá no debe perder lo ya avisado
-        print(f"No pude armar coincidencias o resumen ({type(e).__name__}: {str(e)[:120]})")
+    for paso in (coincidencias, resumen, semanal):
+        try:
+            paso(vistas, nombres, mandar, ahora)
+        except Exception as e:                             # un error acá no debe perder lo ya avisado
+            print(f"No pude armar {paso.__name__} ({type(e).__name__}: {str(e)[:120]})")
 
 
 def cargar():
@@ -414,8 +680,9 @@ def main():
             for o in lista[-3:]:
                 print("  ", json.dumps(o))
             if lista:
-                print("Mensaje de prueba enviado:", enviar("PRUEBA (operación ya pasada)\n" + armar(pid, nombres[pid],
-                      agrupar([(lista[-1], float(lista[-1]["executedQty"]))]))[0][0]))
+                print("Mensaje de prueba enviado:", bool(enviar("PRUEBA (operación ya pasada)\n" + texto_ficha(
+                    anteriores(lista, lista[-1]["symbol"], datos(lista[-1])[0], momento(lista[-1]) + 1)
+                    or nueva_ficha(lista[-1], datos(lista[-1])[0]), pid, nombres[pid]))))
         return
     if "--una-vez" in sys.argv:
         return una_vez(nombres)
