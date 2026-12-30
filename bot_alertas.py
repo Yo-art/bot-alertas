@@ -651,7 +651,7 @@ def extras(vistas, nombres, mandar=None, ahora=None):
 
 AYUDA = """<b>Comandos</b>
 /abiertas – posiciones abiertas con precio de entrada y actual (también /abiertas BTC o /abiertas alpha)
-/precios – lo mismo que /abiertas
+/precios – lo mismo que /abiertas (también /precios BTC)
 /trader alpha – detalle de un trader
 /hoy – resumen del día hasta ahora
 /ranking – los 9 ordenados por rendimiento
@@ -748,10 +748,18 @@ def lineas_abiertas(filas, precios):
 
 
 def cmd_abiertas(arg, vistas, nombres, leer, leer_pos):
-    uno = buscar_trader(arg, nombres)
-    moneda = "" if uno else arg.strip().upper()
+    precios, pedido = precios_actuales(), arg.strip().upper()
+    pedido = re.sub(r"(?<=.)(USDT|USDC)$", "", pedido)
+    # Primero el nombre exacto de un trader; después una cripto ("BTC" no es "BTC Star"); después parte de un nombre.
+    exacto = any(pedido == FICHAS.get(p, ("",))[0].upper() for p in TRADERS)
+    es_cripto = not exacto and (pedido == "BTC" or precio_de(pedido, precios) is not None)
+    uno = None if es_cripto else buscar_trader(arg, nombres)
+    moneda = "" if uno else pedido
     lineas, sin_leer = [f"📂 <b>POSICIONES ABIERTAS{' · ' + html.escape(moneda) if moneda else ''}</b>"], []
-    precios = precios_actuales()
+    actual = precio_de(moneda, precios) if moneda else None
+    if actual:
+        lineas.append(f"Precio actual: {num(float(f'{actual:.6g}'))}")
+    encabezado = len(lineas)
     for pid in [uno] if uno else sorted(TRADERS, key=puesto):
         try:
             filas = abiertas_de(pid, vistas, leer, leer_pos)
@@ -762,7 +770,7 @@ def cmd_abiertas(arg, vistas, nombres, leer, leer_pos):
         if filas:
             lineas.append(f"\n<b>{apodo(pid, nombres)}</b>\n" + "\n".join(lineas_abiertas(filas[:15], precios))
                           + (f"\n…y {len(filas) - 15} más" if len(filas) > 15 else ""))
-    if len(lineas) == 1:
+    if len(lineas) == encabezado:
         lineas.append("No encontré ninguna.")
     if sin_leer:
         lineas.append("\nNo pude leer: " + ", ".join(sin_leer))
