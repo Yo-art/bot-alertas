@@ -68,6 +68,8 @@ CADA = 30                                                     # segundos entre r
 BASE = "https://www.binance.com/bapi/futures/v1/friendly/future/copy-trade/lead-portfolio"
 HEADERS = {"User-Agent": "Mozilla/5.0", "Content-Type": "application/json", "clienttype": "web"}
 ESTADO = "alertas_vistas.json"
+# Datos públicos de mercado de Binance (spot). El precio de futuros casi siempre difiere muy poco.
+PRECIOS = "https://data-api.binance.vision/api/v3/ticker/price"
 
 
 def leer_env(ruta=".env"):
@@ -648,7 +650,8 @@ def extras(vistas, nombres, mandar=None, ahora=None):
 # ------------------------------------------------------------------ comandos
 
 AYUDA = """<b>Comandos</b>
-/abiertas – posiciones abiertas (también /abiertas BTC o /abiertas alpha)
+/abiertas – posiciones abiertas con precio de entrada y actual (también /abiertas BTC o /abiertas alpha)
+/precios – lo mismo que /abiertas
 /trader alpha – detalle de un trader
 /hoy – resumen del día hasta ahora
 /ranking – los 9 ordenados por rendimiento
@@ -658,7 +661,7 @@ AYUDA = """<b>Comandos</b>
 
 <i>Respondo en la próxima revisión (hasta unos 5 minutos).</i>"""
 
-MENU = [("abiertas", "Posiciones abiertas"), ("trader", "Detalle de un trader"), ("hoy", "Resumen del día"),
+MENU = [("abiertas", "Posiciones abiertas"), ("precios", "Abiertas con precio actual"), ("trader", "Detalle de un trader"), ("hoy", "Resumen del día"),
         ("ranking", "Los 9 por rendimiento"), ("silenciar", "Apagar avisos de un trader"),
         ("activar", "Prender avisos de un trader"), ("ayuda", "Lista de comandos")]
 
@@ -697,19 +700,58 @@ def abiertas_de(pid, vistas, leer, leer_pos):
     return sorted(halladas.values())
 
 
-def linea_abierta(moneda, lado, precio, cantidad):
+def precios_actuales():
+    """Todos los precios spot en una sola consulta. Si falla devuelve {} y se muestra sin precio actual."""
+    try:
+        r = requests.get(PRECIOS, headers={"User-Agent": "Mozilla/5.0"}, timeout=20)
+        r.raise_for_status()
+        return {x["symbol"]: float(x["price"]) for x in r.json()}
+    except Exception as e:
+        print(f"No pude leer precios ({type(e).__name__}: {str(e)[:120]})")
+        return {}
+
+
+def precio_de(moneda, precios):
+    """Precio actual de una moneda. 1000PEPE y similares son el precio de PEPE multiplicado."""
+    moneda = moneda.upper()
+    if moneda in NO_CRIPTO:                                # una cripto con el mismo nombre no es lo mismo
+        return None
+    m = re.match(r"(1000000|1000)(.+)", moneda)
+    base, factor = (m.group(2), int(m.group(1))) if m else (moneda, 1)
+    for nombre_par, por in ((moneda, 1), (base, factor)):
+        for cotizada in ("USDT", "USDC"):
+            if precios.get(nombre_par + cotizada):
+                return precios[nombre_par + cotizada] * por
+    return None
+
+
+def linea_abierta(moneda, lado, precio, cantidad, actual=None):
     texto = f"{'🟢' if lado == 'LONG' else '🔴'} {lado} {html.escape(moneda)}"
     if precio:
         texto += f" · entrada {num(precio)}"
     if precio and cantidad:
         texto += f" · {num(precio * cantidad, 0)} USDT"
+    if actual:
+        texto += f"\n      ahora {num(float(f'{actual:.6g}'))}"
+        if precio:
+            a_favor = (actual / precio - 1) * 100 * (1 if lado == "LONG" else -1)
+            texto += f" · {'✅' if a_favor >= 0 else '❌'} {con_signo(round(a_favor, 2))}%"
     return texto
+
+
+PIE_PRECIOS = ("El % es cuánto se movió el precio a favor o en contra desde la entrada, sin apalancamiento. "
+               "Precio actual: mercado spot de Binance.")
+
+
+def lineas_abiertas(filas, precios):
+    return [linea_abierta(*x, actual=precio_de(x[0], precios)) for x in filas]
 
 
 def cmd_abiertas(arg, vistas, nombres, leer, leer_pos):
     uno = buscar_trader(arg, nombres)
     moneda = "" if uno else arg.strip().upper()
     lineas, sin_leer = [f"📂 <b>POSICIONES ABIERTAS{' · ' + html.escape(moneda) if moneda else ''}</b>"], []
+    precios = precios_actuales()
     for pid in [uno] if uno else sorted(TRADERS, key=puesto):
         try:
             filas = abiertas_de(pid, vistas, leer, leer_pos)
@@ -718,14 +760,14 @@ def cmd_abiertas(arg, vistas, nombres, leer, leer_pos):
             continue
         filas = [x for x in filas if not moneda or x[0].upper() == moneda]
         if filas:
-            lineas.append(f"\n<b>{apodo(pid, nombres)}</b>\n" + "\n".join(linea_abierta(*x) for x in filas[:15])
+            lineas.append(f"\n<b>{apodo(pid, nombres)}</b>\n" + "\n".join(lineas_abiertas(filas[:15], precios))
                           + (f"\n…y {len(filas) - 15} más" if len(filas) > 15 else ""))
     if len(lineas) == 1:
         lineas.append("No encontré ninguna.")
     if sin_leer:
         lineas.append("\nNo pude leer: " + ", ".join(sin_leer))
     lineas.append("\n<i>Reconstruido a partir de sus órdenes e historial: puede faltar alguna antigua. "
-                  "Los montos son aproximados.</i>")
+                  f"Los montos son aproximados. {PIE_PRECIOS}</i>")
     return "\n".join(lineas)
 
 
@@ -753,7 +795,8 @@ def cmd_trader(arg, vistas, nombres, leer, leer_pos, leer_roi, leer_cap):
     try:
         filas = abiertas_de(pid, vistas, leer, leer_pos)
         lineas.append("\n<b>Abiertas</b>" if filas else "\nSin posiciones abiertas a la vista.")
-        lineas += [linea_abierta(*x) for x in filas[:15]]
+        if filas:
+            lineas += lineas_abiertas(filas[:15], precios_actuales()) + [f"<i>{PIE_PRECIOS}</i>"]
     except Exception:
         lineas.append("\nAhora no pude leer sus posiciones.")
     lineas.append(f'\n<a href="https://www.binance.com/es-AR/copy-trading/lead-details/{pid}">Ver perfil</a>')
@@ -774,7 +817,7 @@ def responder_comando(texto, vistas, nombres, leer=operaciones, leer_pos=posicio
                       leer_cap=capital):
     partes = texto.strip().split(maxsplit=1)
     orden, arg = partes[0].lower().split("@")[0], partes[1] if len(partes) > 1 else ""
-    if orden == "/abiertas":
+    if orden in ("/abiertas", "/precios"):
         return cmd_abiertas(arg, vistas, nombres, leer, leer_pos)
     if orden == "/trader":
         return cmd_trader(arg, vistas, nombres, leer, leer_pos, leer_roi, leer_cap)
@@ -816,9 +859,10 @@ def comandos(vistas, nombres, pedir=None, mandar=None, ahora=None, **lectores):
         vistas["_bot"] = huella
         vistas.pop("_upd", None)
         vistas.pop("_menu", None)
-    if not vistas.get("_menu"):
+    if vistas.get("_menu") != len(MENU):
         menu = [dict(command=c, description=d) for c, d in MENU]
-        vistas["_menu"] = bool(pedir("setMyCommands", commands=menu).get("ok"))
+        if pedir("setMyCommands", commands=menu).get("ok"):
+            vistas["_menu"] = len(MENU)
     r = pedir("getUpdates", offset=vistas.get("_upd", 0), timeout=0, allowed_updates=["message"])
     if not r.get("ok"):
         if r:
